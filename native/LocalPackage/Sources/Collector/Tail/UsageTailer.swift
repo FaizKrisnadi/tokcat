@@ -174,8 +174,13 @@ public struct UsageTailerConfig: Sendable {
 }
 
 public actor UsageTailer {
+    private struct RingEntry {
+        var event: UsageEvent
+        var dedupKey: String
+    }
+
     var files: [String: TailFileState] = [:]  // internal for tests
-    private(set) var events: [UsageEvent] = []
+    private var entries: [RingEntry] = []
     private(set) var seen: [String: Int] = [:]
     private var cold = true
     private var hermesSnapshots: [String: HermesTailSnapshot] = [:]
@@ -667,15 +672,15 @@ public actor UsageTailer {
     /// Append an event, deduplicating against `dedupKey` (use `""` to skip
     /// dedup). A dedup hit merges per-field max into the existing event.
     private func pushEvent(_ event: UsageEvent, dedupKey: String) -> Bool {
-        if !dedupKey.isEmpty, let idx = seen[dedupKey], events.indices.contains(idx) {
-            events[idx].input = max(events[idx].input, event.input)
-            events[idx].output = max(events[idx].output, event.output)
-            events[idx].cacheRead = max(events[idx].cacheRead, event.cacheRead)
-            events[idx].cacheWrite = max(events[idx].cacheWrite, event.cacheWrite)
+        if !dedupKey.isEmpty, let idx = seen[dedupKey], entries.indices.contains(idx) {
+            entries[idx].event.input = max(entries[idx].event.input, event.input)
+            entries[idx].event.output = max(entries[idx].event.output, event.output)
+            entries[idx].event.cacheRead = max(entries[idx].event.cacheRead, event.cacheRead)
+            entries[idx].event.cacheWrite = max(entries[idx].event.cacheWrite, event.cacheWrite)
             return false
         }
-        let idx = events.count
-        events.append(event)
+        let idx = entries.count
+        entries.append(RingEntry(event: event, dedupKey: dedupKey))
         if !dedupKey.isEmpty {
             seen[dedupKey] = idx
         }
@@ -684,11 +689,15 @@ public actor UsageTailer {
 
     private func trimEvents() {
         let cutoff = now() - eventWindowSecs * 1000
-        let before = events.count
-        events.removeAll { $0.tsMs < cutoff }
-        if events.count == before { return }
-        // Indices into `events` shifted; the whole index map is stale.
-        seen.removeAll()
+        let before = entries.count
+        entries.removeAll { $0.event.tsMs < cutoff }
+        if entries.count == before { return }
+        // Indices into `entries` shifted after eviction; rebuild `seen` for
+        // surviving entries so active streaming retries keep deduplicating.
+        seen.removeAll(keepingCapacity: true)
+        for (idx, entry) in entries.enumerated() where !entry.dedupKey.isEmpty {
+            seen[entry.dedupKey] = idx
+        }
     }
 
     // MARK: - Rates & trace (usage_tail.rs:672-725)
@@ -711,8 +720,8 @@ public actor UsageTailer {
     private func windowTotal(_ secs: Int64) -> Int64 {
         let cutoff = now() - secs * 1000
         var total: Int64 = 0
-        for event in events where event.tsMs >= cutoff {
-            total = satAdd(total, event.total)
+        for entry in entries where entry.event.tsMs >= cutoff {
+            total = satAdd(total, entry.event.total)
         }
         return total
     }
@@ -724,7 +733,8 @@ public actor UsageTailer {
         let cutoff = now() - windowSecs * 1000
         struct Key: Hashable { let client, agent, model: String }
         var groups: [Key: (tokens: Int64, messages: Int)] = [:]
-        for e in events where e.tsMs >= cutoff {
+        for entry in entries where entry.event.tsMs >= cutoff {
+            let e = entry.event
             let key = Key(client: e.client, agent: e.agent, model: e.model)
             var slot = groups[key] ?? (0, 0)
             slot.tokens = satAdd(slot.tokens, e.total)
@@ -756,7 +766,8 @@ public actor UsageTailer {
         // the per-client rollups are folded out of `groups` afterwards —
         // there are a handful of groups and thousands of events.
         var groups: [Key: (tokens: Int64, messages: Int, recent: Int64)] = [:]
-        for e in events where e.tsMs >= cutoff {
+        for entry in entries where entry.event.tsMs >= cutoff {
+            let e = entry.event
             let key = Key(client: e.client, agent: e.agent, model: e.model)
             var slot = groups[key] ?? (0, 0, 0)
             slot.tokens += e.total
@@ -784,7 +795,7 @@ public actor UsageTailer {
 
     /// Snapshot of the raw event ring (for the tail-sim/tail-live dumps).
     public func eventsSnapshot() -> [UsageEvent] {
-        events
+        entries.map(\.event)
     }
 
     /// Push already-diffed events into the ring. Used by network live
@@ -797,8 +808,7 @@ public actor UsageTailer {
         let cutoff = now() - eventWindowSecs * 1000
         for event in incoming {
             if event.total <= 0 { continue }
-            // Do not append already-expired rows: trimEvents wipes `seen`
-            // whenever it drops anything, which would break Claude dedup.
+            // Skip already-expired rows so they never churn the ring.
             if event.tsMs < cutoff { continue }
             if pushEvent(event, dedupKey: "") { added += 1 }
         }

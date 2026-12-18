@@ -232,10 +232,11 @@ struct SettingsSheet: View {
             let ok = await quotaStore.setCursorUsageEnabled(enabled)
             if !ok && enabled {
                 store.settings.cursorUsage = false
-            } else if ok && enabled {
-                // Mirror App.tsx's setRefreshTick: the fetch just wrote the
-                // events cache, so rebuild the graph now instead of making
-                // the user wait for ⌘R / the 30-min tick.
+            } else if ok {
+                // Mirror App.tsx's setRefreshTick: on enable the fetch just
+                // wrote the events cache, and on disable it cleared the cache,
+                // so rebuild the graph now instead of making the user wait
+                // for ⌘R / the 30-min tick.
                 store.refresh()
             }
             cursorUsageBusy = false

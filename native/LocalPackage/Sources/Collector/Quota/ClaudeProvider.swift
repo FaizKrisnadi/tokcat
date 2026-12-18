@@ -185,34 +185,88 @@ struct ClaudeUsageResponse: Decodable {
 
 public enum ClaudeQuotaProvider {
     /// Whether Claude OAuth has been set up at all, mirroring the lookup
-    /// order in loadClaudeCredentials (env override, Keychain, file).
+    /// order in loadConfiguredClaudeCredentials (env override, Keychain, file).
     public static var isConfigured: Bool {
-        if environmentToken() != nil { return true }
-        switch loadCredentialsFromKeychain() {
-        case .success(.some): return true
-        // A stalled Keychain read tells us nothing. Treat it as configured
-        // so the tile stays and surfaces the error, rather than vanishing
-        // as if Claude had never been set up.
-        case .failure: return true
-        case .success(.none): break
+        get async {
+            if environmentToken() != nil { return true }
+            switch await loadCredentialsFromKeychain() {
+            case .success(.some): return true
+            // A stalled Keychain read tells us nothing. Treat it as configured
+            // so the tile stays and surfaces the error, rather than vanishing
+            // as if Claude had never been set up.
+            case .failure: return true
+            case .success(.none): break
+            }
+            return FileManager.default.fileExists(atPath: claudeCredentialsPath().path)
         }
-        return FileManager.default.fileExists(atPath: claudeCredentialsPath().path)
+    }
+
+    /// Single-pass entry point used by `AgentQuota.run()`: reads Keychain at
+    /// most once, returning `nil` when Claude is unconfigured and an error
+    /// snapshot on Keychain stalls, malformed credentials, expiry, or HTTP
+    /// errors.
+    public static func fetchIfConfigured() async -> AgentUsageSnapshot? {
+        await fetchIfConfigured(
+            keychainLoader: { await loadCredentialsFromKeychain() },
+            userAgentProvider: { await claudeUserAgent() },
+            httpSend: { try await QuotaHTTP.send($0) })
+    }
+
+    static func fetchIfConfigured(
+        environmentLoader: @Sendable () -> ClaudeCredentials? = {
+            loadCredentialsFromEnvironment()
+        },
+        keychainLoader: @Sendable () async -> Result<String?, QuotaError>,
+        credentialsPath: URL = claudeCredentialsPath(),
+        userAgentProvider: @Sendable () async -> String,
+        httpSend: @Sendable (URLRequest) async throws -> (status: Int, body: Data)
+    ) async -> AgentUsageSnapshot? {
+        do {
+            guard let credentials = try await loadConfiguredClaudeCredentials(
+                environmentLoader: environmentLoader,
+                keychainLoader: keychainLoader,
+                credentialsPath: credentialsPath)
+            else {
+                return nil
+            }
+            return try await fetchInner(
+                credentials: credentials,
+                userAgentProvider: userAgentProvider,
+                httpSend: httpSend)
+        } catch {
+            return errorSnapshot("\(error)")
+        }
     }
 
     public static func fetch() async -> AgentUsageSnapshot {
         do {
             return try await fetchInner()
         } catch {
-            return AgentUsageSnapshot(
-                clientId: "claude", source: "oauth",
-                updatedAt: QuotaDates.rfc3339Millis(Date()),
-                identity: nil, windows: [], credits: nil,
-                error: "\(error)")
+            return errorSnapshot("\(error)")
         }
     }
 
+    private static func errorSnapshot(_ message: String) -> AgentUsageSnapshot {
+        AgentUsageSnapshot(
+            clientId: "claude", source: "oauth",
+            updatedAt: QuotaDates.rfc3339Millis(Date()),
+            identity: nil, windows: [], credits: nil,
+            error: message)
+    }
+
     static func fetchInner() async throws -> AgentUsageSnapshot {
-        let credentials = try loadClaudeCredentials()
+        let credentials = try await loadClaudeCredentials()
+        return try await fetchInner(
+            credentials: credentials,
+            userAgentProvider: { await claudeUserAgent() },
+            httpSend: { try await QuotaHTTP.send($0) })
+    }
+
+    static func fetchInner(
+        credentials: ClaudeCredentials,
+        userAgentProvider: @Sendable () async -> String,
+        httpSend: @Sendable (URLRequest) async throws -> (status: Int, body: Data)
+    ) async throws -> AgentUsageSnapshot {
         try validateCredentials(credentials)
 
         var request = URLRequest(url: URL(string: claudeUsageURL)!)
@@ -221,13 +275,13 @@ public enum ClaudeQuotaProvider {
         request.setValue("Bearer \(credentials.accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue(claudeUserAgent(), forHTTPHeaderField: "User-Agent")
+        request.setValue(await userAgentProvider(), forHTTPHeaderField: "User-Agent")
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
 
         let status: Int
         let body: Data
         do {
-            (status, body) = try await QuotaHTTP.send(request)
+            (status, body) = try await httpSend(request)
         } catch {
             throw QuotaError("Claude OAuth request failed: \(error.localizedDescription)")
         }
@@ -284,12 +338,23 @@ public enum ClaudeQuotaProvider {
             .flatMap { $0.isEmpty ? nil : $0 }
     }
 
-    static func loadClaudeCredentials() throws -> ClaudeCredentials {
-        if let credentials = loadCredentialsFromEnvironment() {
+    /// Load credentials once, returning `nil` when Claude OAuth is not set up.
+    /// Keychain stalls and unreadable/malformed credential files throw instead
+    /// of returning `nil` so the tile surfaces the failure.
+    static func loadConfiguredClaudeCredentials(
+        environmentLoader: @Sendable () -> ClaudeCredentials? = {
+            loadCredentialsFromEnvironment()
+        },
+        keychainLoader: @Sendable () async -> Result<String?, QuotaError> = {
+            await loadCredentialsFromKeychain()
+        },
+        credentialsPath: URL = claudeCredentialsPath()
+    ) async throws -> ClaudeCredentials? {
+        if let credentials = environmentLoader() {
             return credentials
         }
 
-        switch loadCredentialsFromKeychain() {
+        switch await keychainLoader() {
         case .success(.some(let raw)):
             return try parseClaudeCredentialsData(raw)
         case .failure(let error):
@@ -298,7 +363,6 @@ public enum ClaudeQuotaProvider {
             break
         }
 
-        let credentialsPath = claudeCredentialsPath()
         if FileManager.default.fileExists(atPath: credentialsPath.path) {
             do {
                 let raw = try String(contentsOf: credentialsPath, encoding: .utf8)
@@ -311,7 +375,14 @@ public enum ClaudeQuotaProvider {
             }
         }
 
-        throw QuotaError("Claude OAuth credentials not found. Run `claude` to authenticate.")
+        return nil
+    }
+
+    static func loadClaudeCredentials() async throws -> ClaudeCredentials {
+        guard let credentials = try await loadConfiguredClaudeCredentials() else {
+            throw QuotaError("Claude OAuth credentials not found. Run `claude` to authenticate.")
+        }
+        return credentials
     }
 
     static func loadCredentialsFromEnvironment() -> ClaudeCredentials? {
@@ -328,12 +399,12 @@ public enum ClaudeQuotaProvider {
             scopes: scopes, rateLimitTier: nil, subscriptionType: nil)
     }
 
-    /// Keychain lookup through the subprocess guard. `.success(nil)` means
+    /// Keychain lookup through the async subprocess guard. `.success(nil)` means
     /// the item genuinely isn't there (fall through to the file);
     /// `.failure` is a spawn error or a stall — surfaced, not swallowed.
-    static func loadCredentialsFromKeychain() -> Result<String?, QuotaError> {
+    static func loadCredentialsFromKeychain() async -> Result<String?, QuotaError> {
         #if os(macOS)
-        let result = outputWithTimeout(
+        let result = await outputWithTimeout(
             "/usr/bin/security",
             ["find-generic-password", "-s", claudeKeychainService, "-w"],
             timeout: subprocessTimeout)
@@ -423,11 +494,11 @@ public enum ClaudeQuotaProvider {
         }
     }
 
-    /// `claude_user_agent`: `claude --version` through the subprocess guard,
-    /// falling back to a pinned version string. Resolved via /usr/bin/env
-    /// because Foundation.Process does not do PATH lookup itself.
-    static func claudeUserAgent() -> String {
-        let result = outputWithTimeout(
+    /// `claude_user_agent`: `claude --version` through the async subprocess
+    /// guard, falling back to a pinned version string. Resolved via
+    /// /usr/bin/env because Foundation.Process does not do PATH lookup itself.
+    static func claudeUserAgent() async -> String {
+        let result = await outputWithTimeout(
             "/usr/bin/env", ["claude", "--version"], timeout: subprocessTimeout)
         if case .success(.ok(let stdout)) = result,
            let text = String(data: stdout, encoding: .utf8),

@@ -427,10 +427,10 @@ private func grokLine(_ total: Int64, _ model: String?, _ tsMs: Int64) -> String
     }
 
     // Event ring trim: events past EVENT_WINDOW_SECS are dropped and the
-    // seen index map is cleared wholesale (usage_tail.rs:660-670), so a
-    // late retry of a trimmed message appends a fresh event instead of
-    // merging into a stale index.
-    @Test func trimClearsSeenIndexWholesale() async throws {
+    // When trimEvents() evicts expired entries, `seen` must be rebuilt from
+    // surviving entries (not wiped wholesale) so active streaming retries still
+    // merge by per-field max instead of double-counting.
+    @Test func trimRebuildsSeenIndexForSurvivingEvents() async throws {
         let home = try tailTempDir("trim-home")
         defer { try? FileManager.default.removeItem(at: home) }
         let projects = home.appendingPathComponent(".claude/projects/p")
@@ -438,48 +438,77 @@ private func grokLine(_ total: Int64, _ model: String?, _ tsMs: Int64) -> String
             at: projects, withIntermediateDirectories: true)
         let path = projects.appendingPathComponent("s.jsonl").path
 
-        // Fixed clock so the first event (1h-5s old) survives tick 1 but is
-        // trimmed on tick 2 when the clock advances.
+        // Fixed clock so msg_a (1h-5s old) survives tick 1 alongside fresh
+        // msg_b and msg_c, then expires on tick 2 when the clock advances.
         let fixedNow = 1_700_000_000_000 as Int64
         let clock = ClockBox(now: fixedNow)
         let tailer = UsageTailer(config: UsageTailerConfig(
             simulatedHome: home.path, nowMs: { clock.value }))
 
-        func line(_ msgId: String, _ tsMs: Int64, _ input: Int) -> String {
+        func line(_ msgId: String, _ tsMs: Int64, _ input: Int, _ output: Int = 0) -> String {
             let date = Date(timeIntervalSince1970: Double(tsMs) / 1000.0)
             let f = ISO8601DateFormatter()
             f.formatOptions = [.withInternetDateTime]
             return """
-            {"type":"assistant","timestamp":"\(f.string(from: date))","requestId":"r","message":{"id":"\(msgId)","model":"m","usage":{"input_tokens":\(input),"output_tokens":0,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
+            {"type":"assistant","timestamp":"\(f.string(from: date))","requestId":"r","message":{"id":"\(msgId)","model":"m","usage":{"input_tokens":\(input),"output_tokens":\(output),"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}
             """
         }
 
-        try (line("msg_a", fixedNow - 3_595_000, 11) + "\n")
+        try [
+            line("msg_a", fixedNow - 3_595_000, 11, 1),
+            line("msg_b", fixedNow - 2_000, 22, 4),
+        ].joined(separator: "\n").appending("\n")
             .write(toFile: path, atomically: true, encoding: .utf8)
-        #expect(await tailer.tick() == 1)
-        #expect(await tailer.seen.count == 1)
+        #expect(await tailer.tick() == 2)
+        // Interleave a non-deduped event (empty dedupKey) between msg_b and msg_c
+        // so index shifting spans both keyed and unkeyed entries.
+        #expect(await tailer.ingest([
+            UsageEvent(
+                tsMs: fixedNow - 1_500, client: tailClientCursor, agent: "main",
+                model: "m", input: 5, output: 0, cacheRead: 0, cacheWrite: 0),
+        ]) == 1)
 
-        // Advance past the window; append an unrelated event to trigger a
-        // trim that removes msg_a.
+        // Advance past msg_a's 1h expiry and append msg_c to trigger trimEvents().
         clock.value = fixedNow + 10_000
         let handle = FileHandle(forWritingAtPath: path)!
         try handle.seekToEnd()
         try handle.write(
-            contentsOf: Data((line("msg_b", fixedNow + 9_000, 22) + "\n").utf8))
+            contentsOf: Data((line("msg_c", fixedNow + 9_000, 33, 6) + "\n").utf8))
         try handle.close()
         #expect(await tailer.tick() == 1)
-        #expect(await tailer.eventsSnapshot().map(\.input) == [22])
-        // seen cleared wholesale — msg_b's own key is gone too.
-        #expect(await tailer.seen.isEmpty)
 
-        // A retry of msg_b now appends instead of merging.
+        let afterTrim = await tailer.eventsSnapshot()
+        #expect(afterTrim.map(\.input) == [22, 5, 33])
+        let rebuiltSeen = await tailer.seen
+        #expect(rebuiltSeen["claude:msg_a:r"] == nil)
+        #expect(rebuiltSeen["claude:msg_b:r"] == 0)
+        #expect(rebuiltSeen["claude:msg_c:r"] == 2)
+        #expect(rebuiltSeen.count == 2)
+
+        // Streaming retries of both surviving messages must merge per-field max
+        // instead of appending duplicate events.
         let handle2 = FileHandle(forWritingAtPath: path)!
         try handle2.seekToEnd()
-        try handle2.write(
-            contentsOf: Data((line("msg_b", fixedNow + 9_000, 22) + "\n").utf8))
+        try handle2.write(contentsOf: Data([
+            line("msg_b", fixedNow - 2_000, 20, 9),
+            line("msg_c", fixedNow + 9_000, 40, 2),
+        ].joined(separator: "\n").appending("\n").utf8))
         try handle2.close()
-        #expect(await tailer.tick() == 1)
-        #expect(await tailer.eventsSnapshot().count == 2)
+        #expect(await tailer.tick() == 0)
+
+        let afterRetries = await tailer.eventsSnapshot()
+        #expect(afterRetries.count == 3)
+        #expect(afterRetries[0].input == 22)
+        #expect(afterRetries[0].output == 9)
+        #expect(afterRetries[2].input == 40)
+        #expect(afterRetries[2].output == 6)
+
+        let claudeBucket = try #require(
+            await tailer.trace(windowSecs: 3600)
+                .first { $0.client == "claude-code" })
+        #expect(claudeBucket.messages == 2)
+        // msg_b (max(22, 20) + max(4, 9) = 31) + msg_c (max(33, 40) + max(6, 2) = 46)
+        #expect(claudeBucket.tokens == 77)
     }
 }
 

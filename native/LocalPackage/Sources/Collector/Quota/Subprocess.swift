@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // Port of the subprocess guard in agent_usage.rs (:865-946).
@@ -19,7 +20,7 @@ import Foundation
 let subprocessTimeout: TimeInterval = 5
 
 /// Outcome of `outputWithTimeout`, kept three-way on purpose.
-enum SubprocessOutcome {
+enum SubprocessOutcome: Sendable {
     /// Exited zero; stdout captured.
     case ok(Data)
     /// Ran to completion and exited non-zero.
@@ -28,37 +29,180 @@ enum SubprocessOutcome {
     case timedOut
 }
 
-/// Wrapper for moving non-Sendable Foundation handles into the reader
-/// thread. Safe here because the semaphore orders every access.
-private struct UncheckedSendable<T>: @unchecked Sendable {
-    let value: T
-}
+/// Coordinates non-blocking pipe draining (`DispatchSourceRead`), process exit
+/// (`Process.terminationHandler`), deadline enforcement (`DispatchSourceTimer`),
+/// and Swift task cancellation on a single serial `DispatchQueue` so Swift's
+/// cooperative thread pool is never blocked by `DispatchSemaphore` or `usleep`.
+private final class SubprocessRunState: @unchecked Sendable {
+    private let queue: DispatchQueue
+    private let process: Process
+    private let readHandle: FileHandle
+    private let readSource: any DispatchSourceRead
+    private let timer: any DispatchSourceTimer
 
-private final class OutputBuffer: @unchecked Sendable {
-    private let lock = NSLock()
-    private var data = Data()
+    private var buffer = Data()
+    private var stdoutEOF = false
+    private var terminated = false
+    private var terminationStatus: Int32 = -1
+    private var finished = false
+    private var readSourceCancelled = false
+    private var timerCancelled = false
 
-    func store(_ new: Data) {
-        lock.lock()
-        data = new
-        lock.unlock()
+    private var continuation: CheckedContinuation<Result<SubprocessOutcome, QuotaError>, Never>?
+    private var pendingResult: Result<SubprocessOutcome, QuotaError>?
+
+    init(process: Process, readHandle: FileHandle, timeout: TimeInterval) {
+        let queue = DispatchQueue(label: "tokcat.subprocess", qos: .utility)
+        self.queue = queue
+        self.process = process
+        self.readHandle = readHandle
+
+        let fd = readHandle.fileDescriptor
+        let flags = fcntl(fd, F_GETFL)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        self.readSource = DispatchSource.makeReadSource(fileDescriptor: fd, queue: queue)
+        self.timer = DispatchSource.makeTimerSource(queue: queue)
+
+        readSource.setEventHandler { [weak self] in
+            self?.drainStdout()
+        }
+        readSource.setCancelHandler { [readHandle] in
+            try? readHandle.close()
+        }
+
+        timer.setEventHandler { [weak self] in
+            self?.onTimeoutOrCancel()
+        }
+        timer.schedule(deadline: .now() + max(timeout, 0))
     }
 
-    func take() -> Data {
-        lock.lock()
-        defer { lock.unlock() }
-        return data
+    func start() throws {
+        // Install terminationHandler before launching so a fast-exiting child
+        // can never complete before the handler is attached.
+        process.terminationHandler = { [weak self] proc in
+            let status = proc.terminationStatus
+            proc.terminationHandler = nil
+            guard let self else { return }
+            self.queue.async {
+                self.terminated = true
+                self.terminationStatus = status
+                self.maybeFinish()
+            }
+        }
+        do {
+            try process.run()
+        } catch {
+            process.terminationHandler = nil
+            cancelSources()
+            readSource.resume()
+            timer.resume()
+            throw error
+        }
+        readSource.resume()
+        timer.resume()
+    }
+
+    func attach(
+        _ continuation: CheckedContinuation<Result<SubprocessOutcome, QuotaError>, Never>
+    ) {
+        queue.async {
+            if let result = self.pendingResult {
+                self.pendingResult = nil
+                continuation.resume(returning: result)
+            } else {
+                self.continuation = continuation
+            }
+        }
+    }
+
+    func cancel() {
+        queue.async {
+            self.onTimeoutOrCancel()
+        }
+    }
+
+    private func drainStdout() {
+        guard !finished && !stdoutEOF else { return }
+        let fd = readHandle.fileDescriptor
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        while true {
+            let n = chunk.withUnsafeMutableBytes { buf in
+                Darwin.read(fd, buf.baseAddress, buf.count)
+            }
+            if n > 0 {
+                buffer.append(chunk, count: n)
+                continue
+            }
+            if n == 0 {
+                stdoutEOF = true
+                cancelReadSource()
+                maybeFinish()
+                return
+            }
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK { return }
+            stdoutEOF = true
+            cancelReadSource()
+            maybeFinish()
+            return
+        }
+    }
+
+    private func maybeFinish() {
+        guard !finished && terminated && stdoutEOF else { return }
+        let outcome: SubprocessOutcome = terminationStatus == 0 ? .ok(buffer) : .failed
+        finish(with: .success(outcome))
+    }
+
+    private func onTimeoutOrCancel() {
+        guard !finished else { return }
+        if !terminated {
+            let pid = process.processIdentifier
+            if pid > 0 {
+                _ = kill(pid, SIGKILL)
+            }
+        }
+        finish(with: .success(.timedOut))
+    }
+
+    private func finish(with result: Result<SubprocessOutcome, QuotaError>) {
+        guard !finished else { return }
+        finished = true
+        cancelSources()
+        if let cont = continuation {
+            continuation = nil
+            cont.resume(returning: result)
+        } else {
+            pendingResult = result
+        }
+    }
+
+    private func cancelReadSource() {
+        guard !readSourceCancelled else { return }
+        readSourceCancelled = true
+        readSource.cancel()
+    }
+
+    private func cancelSources() {
+        cancelReadSource()
+        if !timerCancelled {
+            timerCancelled = true
+            timer.cancel()
+        }
     }
 }
 
-/// `output_with_timeout`: run `executable` with `arguments`, reading stdout
-/// with a deadline. `.failure(message)` is a spawn failure only.
+/// `output_with_timeout`: asynchronously run `executable` with `arguments`,
+/// draining stdout with a shared deadline covering both stdout EOF and process
+/// exit. `.failure(error)` is a spawn failure only.
 func outputWithTimeout(
     _ executable: String,
     _ arguments: [String],
     timeout: TimeInterval
-) -> Result<SubprocessOutcome, QuotaError> {
-    let deadline = Date().addingTimeInterval(timeout)
+) async -> Result<SubprocessOutcome, QuotaError> {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -66,55 +210,31 @@ func outputWithTimeout(
     let stdout = Pipe()
     process.standardOutput = stdout
     process.standardError = FileHandle.nullDevice
+
+    let state = SubprocessRunState(
+        process: process,
+        readHandle: stdout.fileHandleForReading,
+        timeout: timeout)
     do {
-        try process.run()
+        try state.start()
     } catch {
         return .failure(QuotaError("\(error.localizedDescription)"))
     }
 
-    // Read on a separate thread: past ~64KB the child blocks writing until
-    // someone drains the pipe, so an in-line read before wait() can deadlock.
-    let buffer = OutputBuffer()
-    let semaphore = DispatchSemaphore(value: 0)
-    let handleBox = UncheckedSendable(value: stdout.fileHandleForReading)
-    Thread.detachNewThread {
-        let data = (try? handleBox.value.readToEnd()) ?? Data()
-        buffer.store(data)
-        semaphore.signal()
-    }
-
-    if semaphore.wait(timeout: .now() + timeout) == .timedOut {
-        killAndReap(process)
-        return .success(.timedOut)
-    }
-    // A closed pipe doesn't mean the child is gone — it can close stdout and
-    // keep running, so the reap gets the same deadline the read did. An
-    // unbounded wait here would park this thread for the child's lifetime
-    // and hand back a success as if nothing were wrong.
-    guard let status = waitUntil(process, deadline: deadline) else {
-        killAndReap(process)
-        return .success(.timedOut)
-    }
-    return .success(status == 0 ? .ok(buffer.take()) : .failed)
-}
-
-/// Poll for exit until `deadline`. `nil` means still running.
-private func waitUntil(_ process: Process, deadline: Date) -> Int32? {
-    while true {
-        if !process.isRunning {
-            return process.terminationStatus
+    return await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+            state.attach(continuation)
         }
-        if Date() >= deadline {
-            return nil
-        }
-        usleep(10_000)
+    } onCancel: {
+        state.cancel()
     }
 }
 
-/// SIGKILL then reap. The wait is bounded because the signal is uncatchable;
-/// note the reader thread can still outlive this if a grandchild inherited
-/// the pipe, since kill() signals the child alone.
+/// SIGKILL then reap. Used by synchronous callers (`GrokProvider` stdio fallback).
 func killAndReap(_ process: Process) {
-    kill(process.processIdentifier, SIGKILL)
+    let pid = process.processIdentifier
+    if pid > 0 {
+        _ = kill(pid, SIGKILL)
+    }
     process.waitUntilExit()
 }

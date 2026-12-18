@@ -214,6 +214,70 @@ private func fakeJWT(payload: [String: Any]) -> String {
         try Data("{}".utf8).write(to: dir.appendingPathComponent("auth.json"))
         #expect(CodexQuotaProvider.isConfigured)
     }
+
+    @Test func saveCodexCredentialsWritesAtomicallyWith0600AndPreservesUnknownKeys() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokcat-codex-save-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let authPath = dir.appendingPathComponent("auth.json")
+        try Data(#"{"custom_flag":true,"tokens":{"access_token":"old"}}"#.utf8).write(to: authPath)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: authPath.path)
+
+        let credentials = CodexCredentials(
+            accessToken: "new-access",
+            refreshToken: "new-refresh",
+            idToken: "new-id",
+            accountId: "acc-1",
+            lastRefresh: Date(),
+            authPath: authPath,
+            rawJSON: [
+                "custom_flag": true,
+                "tokens": ["access_token": "old", "extra": "keep"],
+            ])
+        try CodexQuotaProvider.saveCodexCredentials(credentials)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: authPath.path)
+        let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((mode & 0o777) == 0o600)
+
+        let saved = try JSONSerialization.jsonObject(with: Data(contentsOf: authPath)) as? [String: Any]
+        #expect(saved?["custom_flag"] as? Bool == true)
+        let tokens = saved?["tokens"] as? [String: Any]
+        #expect(tokens?["access_token"] as? String == "new-access")
+        #expect(tokens?["refresh_token"] as? String == "new-refresh")
+        #expect(tokens?["extra"] as? String == "keep")
+
+        let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(entries == ["auth.json"])
+    }
+
+    @Test func saveCodexCredentialsCleansUpTempFileOnFailure() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokcat-codex-fail-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // Replacing an existing directory with a regular file fails in rename(2).
+        let blockingDir = dir.appendingPathComponent("auth.json")
+        try FileManager.default.createDirectory(at: blockingDir, withIntermediateDirectories: true)
+
+        let credentials = CodexCredentials(
+            accessToken: "new-access",
+            refreshToken: "new-refresh",
+            idToken: nil,
+            accountId: nil,
+            lastRefresh: Date(),
+            authPath: blockingDir,
+            rawJSON: [:])
+
+        #expect(throws: (any Error).self) {
+            try CodexQuotaProvider.saveCodexCredentials(credentials)
+        }
+        let entries = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(entries == ["auth.json"])
+    }
 }
 
 // Test-only convenience: CodexRateLimit is Decodable with no memberwise

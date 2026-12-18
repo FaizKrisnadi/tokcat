@@ -42,6 +42,12 @@ public final class QuotaStore: ObservableObject {
     @Published public private(set) var cursorUsageError: String?
 
     private var autoRefreshTask: Task<Void, Never>?
+    /// True after `start()` has been called so `setCursorQuotaEnabled(true)`
+    /// does not trigger a network fetch during initial app wiring.
+    private var storeStarted = false
+    /// Mirrors `settings.cursorUsage`: when false, Cursor quota is skipped
+    /// completely so no bearer token is sent to `api2.cursor.sh`.
+    public private(set) var cursorQuotaEnabled = false
     /// Set when the user asks for a refresh while one is already running.
     /// Drained by `refresh()` rather than starting a second concurrent pass,
     /// so repeated presses collapse into a single extra fetch.
@@ -50,8 +56,9 @@ public final class QuotaStore: ObservableObject {
     /// The provider fan-out, injectable so the refresh state machine can be
     /// tested without four upstream calls. Production never replaces it; it
     /// is not public, so nothing outside this module can.
-    var runProviders: @Sendable () async -> AgentUsagePayload = {
-        await AgentQuota.run()
+    var runProviders: @Sendable (_ includeCursor: Bool) async -> AgentUsagePayload = {
+        includeCursor in
+        await AgentQuota.run(includeCursor: includeCursor)
     }
 
     public init() {}
@@ -66,11 +73,28 @@ public final class QuotaStore: ObservableObject {
         return map
     }
 
+    /// Gate Cursor OAuth quota polling behind the `cursorUsage` opt-in so
+    /// Tokcat never contacts `api2.cursor.sh` while the user is opted out.
+    public func setCursorQuotaEnabled(_ enabled: Bool) {
+        guard cursorQuotaEnabled != enabled else { return }
+        cursorQuotaEnabled = enabled
+        if enabled {
+            if storeStarted {
+                refreshNow()
+            }
+        } else if var current = payload,
+                  current.agents.contains(where: { $0.clientId == "cursor" }) {
+            current.agents.removeAll { $0.clientId == "cursor" }
+            payload = current
+        }
+    }
+
     // MARK: - Lifecycle
 
     /// Kick the initial fetch and the 30-minute loop. Separate from init so
     /// tests can construct the store inertly.
     public func start() {
+        storeStarted = true
         refresh()
         guard autoRefreshTask == nil else { return }
         autoRefreshTask = Task { [weak self] in
@@ -85,7 +109,7 @@ public final class QuotaStore: ObservableObject {
 
     // MARK: - Refresh
 
-    /// Run the four providers concurrently off-main and publish the result.
+    /// Run the configured providers concurrently off-main and publish the result.
     ///
     /// Best-effort: a call while a fetch is in flight is dropped, which is
     /// what the automatic callers want. Use `refreshNow()` for a press the
@@ -96,8 +120,9 @@ public final class QuotaStore: ObservableObject {
         let run = runProviders
         Task { [weak self] in
             while true {
+                guard let includeCursor = self?.cursorQuotaEnabled else { return }
                 let payload = await Task.detached(priority: .utility) {
-                    await run()
+                    await run(includeCursor)
                 }.value
                 guard let self else { return }
                 self.apply(payload)
@@ -150,7 +175,11 @@ public final class QuotaStore: ObservableObject {
         let stamp = Self.parseGeneratedAt(payload.generatedAt)
         if let stamp, let fetchedAt, stamp < fetchedAt { return }
         let now = stamp ?? Date()
-        self.payload = Self.carryingLastGood(payload, over: self.payload, now: now)
+        var filtered = payload
+        if !cursorQuotaEnabled {
+            filtered.agents.removeAll { $0.clientId == "cursor" }
+        }
+        self.payload = Self.carryingLastGood(filtered, over: self.payload, now: now)
         self.fetchedAt = now
     }
 
@@ -206,9 +235,11 @@ public final class QuotaStore: ObservableObject {
                     try await CursorUsageFetcher.refreshCache()
                 }.value
                 cursorUsageError = nil
+                setCursorQuotaEnabled(true)
                 return true
             } catch {
                 cursorUsageError = "\(error)"
+                setCursorQuotaEnabled(false)
                 return false
             }
         } else {
@@ -216,6 +247,7 @@ public final class QuotaStore: ObservableObject {
                 CursorUsageFetcher.clearCache()
             }.value
             cursorUsageError = nil
+            setCursorQuotaEnabled(false)
             return true
         }
     }

@@ -190,7 +190,7 @@ After installation, launch **Tokcat** from `/Applications`. Click the cat in the
 |---|---|
 | Menubar title | What the menu-bar text shows next to the icon, including live tokens/min and plan usage percent. |
 | Plan source | Shown when the title is set to plan usage: which provider (Auto, Claude, Codex, Grok, Cursor) and which quota window to pin, and whether to show % used or % left. |
-| Cursor usage → Fetch from cursor.com | Off by default. When on, Tokcat backfills per-event Cursor history from cursor.com, gives Cursor its own tab, and polls live usage for the Live session card. Polling pauses when Cursor IDE and Cursor CLI are both quit. |
+| Cursor usage → Fetch from cursor.com | Off by default. When on, Tokcat fetches Cursor plan limits, backfills per-event Cursor history from cursor.com, gives Cursor its own tab, and polls live usage for the Live session card. Polling pauses when Cursor IDE and Cursor CLI are both quit. |
 | Launch at login | Starts Tokcat automatically when you log in (`SMAppService`). |
 | Menubar icon → Animate based on token usage | Spinning cat or party parrot animation that reflects token velocity. |
 | Live trace → Split by agent / model | Expands the Live trace card from one row per client into per-agent and per-model rows. |
@@ -213,7 +213,7 @@ Cursor is a special case: its tab only appears while Settings → Cursor usage �
 
 Limit cards use local OAuth credentials from Codex, Claude, and Grok Build. Run `codex login`, `claude`, or `grok login` to refresh those credentials, then choose Refresh Now. API-key-only Codex auth can still produce local token history, but OAuth usage limits require OAuth login. Cursor's card reads the session token Cursor stores locally — if it says the session expired, open Cursor and sign in again.
 
-Cursor's limit card is separate from Settings → Cursor usage. That toggle backfills the contribution graph with per-event history from cursor.com and enables live-session polling; the plan percentage needs no toggle.
+Cursor's limit card is gated behind Settings → Cursor usage → Fetch from cursor.com so Tokcat does not contact Cursor's API while opted out. Turn that toggle on to show Cursor's plan limits, backfill per-event history, and enable live-session polling.
 
 **The menu-bar window vanishes when I click anywhere**
 

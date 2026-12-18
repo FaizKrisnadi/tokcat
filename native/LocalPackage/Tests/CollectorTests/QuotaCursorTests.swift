@@ -106,4 +106,40 @@ private func cursorNow() -> Date {
         let usage = try JSONDecoder().decode(CursorPeriodUsage.self, from: Data(raw.utf8))
         #expect(usage.planUsage == nil)
     }
+
+    @Test func agentQuotaSkipsCursorWhenOptOutAndIncludesWhenOptIn() async {
+        actor CallRecorder {
+            private(set) var cursorCalls = 0
+            func recordCursor() { cursorCalls += 1 }
+        }
+        @Sendable func stub(_ id: String) -> AgentUsageSnapshot {
+            AgentUsageSnapshot(
+                clientId: id, source: "oauth", updatedAt: "2026-08-01T00:00:00.000Z")
+        }
+
+        let recorder = CallRecorder()
+        let withoutCursor = await AgentQuota.run(
+            includeCursor: false,
+            fetchCodex: { stub("codex") },
+            fetchClaude: { stub("claude") },
+            fetchGrok: { stub("grok") },
+            fetchCursor: {
+                await recorder.recordCursor()
+                return stub("cursor")
+            })
+        #expect(await recorder.cursorCalls == 0)
+        #expect(withoutCursor.agents.map(\.clientId) == ["codex", "claude", "grok"])
+
+        let withCursor = await AgentQuota.run(
+            includeCursor: true,
+            fetchCodex: { stub("codex") },
+            fetchClaude: { stub("claude") },
+            fetchGrok: { stub("grok") },
+            fetchCursor: {
+                await recorder.recordCursor()
+                return stub("cursor")
+            })
+        #expect(await recorder.cursorCalls == 1)
+        #expect(withCursor.agents.map(\.clientId) == ["codex", "claude", "grok", "cursor"])
+    }
 }

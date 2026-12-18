@@ -11,7 +11,7 @@ private func date(_ epochSeconds: Int64) -> Date {
     Date(timeIntervalSince1970: TimeInterval(epochSeconds))
 }
 
-@Suite struct QuotaClaudeTests {
+@Suite(.serialized) struct QuotaClaudeTests {
     @Test func parsesCredentialsFile() throws {
         let raw = """
             {
@@ -194,7 +194,7 @@ private func date(_ epochSeconds: Int64) -> Date {
         #expect(ClaudeQuotaProvider.claudeCredits(disabled) == nil)
     }
 
-    @Test func environmentScopesSplitOnCommasAndSpaces() {
+    @Test func environmentScopesSplitOnCommasAndSpaces() async {
         setenv("TOKCAT_CLAUDE_OAUTH_TOKEN", " tok ", 1)
         setenv("TOKCAT_CLAUDE_OAUTH_SCOPES", "user:profile, user:inference", 1)
         defer {
@@ -205,13 +205,125 @@ private func date(_ epochSeconds: Int64) -> Date {
         #expect(credentials?.accessToken == "tok")
         #expect(credentials?.scopes == ["user:profile", "user:inference"])
         // Env token alone marks Claude as configured.
-        #expect(ClaudeQuotaProvider.isConfigured)
+        #expect(await ClaudeQuotaProvider.isConfigured)
     }
 
-    @Test func userAgentFallsBackWhenClaudeIsMissing() {
+    @Test func userAgentFallsBackWhenClaudeIsMissing() async {
         // Whatever the machine has, the result is always claude-code/<semver-ish>.
-        let userAgent = ClaudeQuotaProvider.claudeUserAgent()
+        let userAgent = await ClaudeQuotaProvider.claudeUserAgent()
         #expect(userAgent.hasPrefix("claude-code/"))
         #expect(userAgent.count > "claude-code/".count)
+    }
+
+    @Test func fetchIfConfiguredReadsKeychainOnceForEachOutcome() async {
+        actor Probe {
+            private(set) var keychainCalls = 0
+            private(set) var userAgentCalls = 0
+            private(set) var httpCalls = 0
+
+            func keychain() { keychainCalls += 1 }
+            func userAgent() { userAgentCalls += 1 }
+            func http() { httpCalls += 1 }
+        }
+
+        let missingPath = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tokcat-missing-\(UUID().uuidString).json")
+
+        // 1. Unconfigured: returns nil after a single Keychain read, never spawns CLI or HTTP.
+        let unconfiguredProbe = Probe()
+        let unconfigured = await ClaudeQuotaProvider.fetchIfConfigured(
+            environmentLoader: { nil },
+            keychainLoader: {
+                await unconfiguredProbe.keychain()
+                return .success(nil)
+            },
+            credentialsPath: missingPath,
+            userAgentProvider: {
+                await unconfiguredProbe.userAgent()
+                return "claude-code/test"
+            },
+            httpSend: { _ in
+                await unconfiguredProbe.http()
+                return (200, Data())
+            })
+        #expect(unconfigured == nil)
+        #expect(await unconfiguredProbe.keychainCalls == 1)
+        #expect(await unconfiguredProbe.userAgentCalls == 0)
+        #expect(await unconfiguredProbe.httpCalls == 0)
+
+        // 2. Keychain stall: returns an error snapshot (tile stays visible) after a single read.
+        let stallProbe = Probe()
+        let stalled = await ClaudeQuotaProvider.fetchIfConfigured(
+            environmentLoader: { nil },
+            keychainLoader: {
+                await stallProbe.keychain()
+                return .failure(QuotaError("Claude Keychain read timed out after 5s."))
+            },
+            credentialsPath: missingPath,
+            userAgentProvider: {
+                await stallProbe.userAgent()
+                return "claude-code/test"
+            },
+            httpSend: { _ in
+                await stallProbe.http()
+                return (200, Data())
+            })
+        #expect(stalled?.error?.contains("timed out") == true)
+        #expect(await stallProbe.keychainCalls == 1)
+        #expect(await stallProbe.userAgentCalls == 0)
+        #expect(await stallProbe.httpCalls == 0)
+
+        // 3. Valid Keychain entry: reads Keychain exactly once, resolves UA once, returns windows.
+        let okProbe = Probe()
+        let validKeychainJSON = """
+            {"claudeAiOauth":{"accessToken":"live-token","scopes":["user:profile"],"subscriptionType":"pro"}}
+            """
+        let okResponse = Data(#"{"five_hour":{"utilization":25,"resets_at":null}}"#.utf8)
+        let okSnapshot = await ClaudeQuotaProvider.fetchIfConfigured(
+            environmentLoader: { nil },
+            keychainLoader: {
+                await okProbe.keychain()
+                return .success(validKeychainJSON)
+            },
+            credentialsPath: missingPath,
+            userAgentProvider: {
+                await okProbe.userAgent()
+                return "claude-code/2.1.0"
+            },
+            httpSend: { _ in
+                await okProbe.http()
+                return (200, okResponse)
+            })
+        #expect(okSnapshot?.error == nil)
+        #expect(okSnapshot?.windows.first?.label == "Session")
+        #expect(okSnapshot?.windows.first?.usedPercent == 25)
+        #expect(await okProbe.keychainCalls == 1)
+        #expect(await okProbe.userAgentCalls == 1)
+        #expect(await okProbe.httpCalls == 1)
+
+        // 4. Expired Keychain entry: fails validation after one Keychain read without spawning UA CLI.
+        let expiredProbe = Probe()
+        let expiredKeychainJSON = """
+            {"claudeAiOauth":{"accessToken":"old-token","expiresAt":1000,"scopes":["user:profile"]}}
+            """
+        let expiredSnapshot = await ClaudeQuotaProvider.fetchIfConfigured(
+            environmentLoader: { nil },
+            keychainLoader: {
+                await expiredProbe.keychain()
+                return .success(expiredKeychainJSON)
+            },
+            credentialsPath: missingPath,
+            userAgentProvider: {
+                await expiredProbe.userAgent()
+                return "claude-code/2.1.0"
+            },
+            httpSend: { _ in
+                await expiredProbe.http()
+                return (200, okResponse)
+            })
+        #expect(expiredSnapshot?.error == "Claude access token expired. Run `claude` to refresh it.")
+        #expect(await expiredProbe.keychainCalls == 1)
+        #expect(await expiredProbe.userAgentCalls == 0)
+        #expect(await expiredProbe.httpCalls == 0)
     }
 }
