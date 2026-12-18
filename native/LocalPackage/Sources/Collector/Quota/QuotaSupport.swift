@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 // Shared helpers for the OAuth quota providers, ported from agent_usage.rs.
@@ -254,4 +255,75 @@ func claudeCredentialsPath() -> URL {
         return URL(fileURLWithPath: home).appendingPathComponent(".claude/.credentials.json")
     }
     return URL(fileURLWithPath: ".claude/.credentials.json")
+}
+
+// MARK: - Atomic private file writes
+
+/// Atomically write `data` to `path` via a unique sibling temp file created
+/// directly with `permissions` (default `0600`), synced to disk, and committed
+/// via `rename(2)`. Removes the temp file on any error so failures never leak
+/// partial files or corrupt an existing target.
+func atomicWritePrivateFile(
+    _ data: Data, to path: URL, permissions: mode_t = 0o600
+) throws {
+    let dir = path.deletingLastPathComponent()
+    let tmp = dir.appendingPathComponent(
+        ".\(path.lastPathComponent).\(UUID().uuidString).tmp")
+    var committed = false
+    defer {
+        if !committed {
+            try? FileManager.default.removeItem(at: tmp)
+        }
+    }
+
+    let fd = open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, permissions)
+    guard fd >= 0 else {
+        throw QuotaError(
+            "create temp file \(tmp.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+
+    var closed = false
+    defer {
+        if !closed {
+            _ = close(fd)
+        }
+    }
+
+    // Enforce exact permissions regardless of the process umask.
+    if fchmod(fd, permissions) != 0 {
+        throw QuotaError(
+            "set permissions on \(tmp.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+
+    try data.withUnsafeBytes { rawBuffer in
+        guard let base = rawBuffer.baseAddress else { return }
+        var offset = 0
+        while offset < rawBuffer.count {
+            let written = write(fd, base.advanced(by: offset), rawBuffer.count - offset)
+            if written < 0 {
+                if errno == EINTR { continue }
+                throw QuotaError(
+                    "write \(tmp.lastPathComponent): \(String(cString: strerror(errno)))")
+            }
+            offset += written
+        }
+    }
+
+    if fsync(fd) != 0 && errno != EINVAL && errno != ENOTSUP {
+        throw QuotaError(
+            "sync \(tmp.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+
+    if close(fd) != 0 {
+        closed = true
+        throw QuotaError(
+            "close \(tmp.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+    closed = true
+
+    if rename(tmp.path, path.path) != 0 {
+        throw QuotaError(
+            "commit \(path.lastPathComponent): \(String(cString: strerror(errno)))")
+    }
+    committed = true
 }

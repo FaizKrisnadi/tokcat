@@ -18,15 +18,20 @@ import Testing
 @MainActor
 private final class ProviderProbe {
     private(set) var calls = 0
+    private(set) var includeCursorArgs: [Bool] = []
     /// Runs on the Nth provider call, before it returns — the seam used to
-    /// simulate a button press landing mid-fetch.
+    /// simulate a button press or toggle landing mid-fetch.
     var onCall: ((Int) -> Void)?
+    /// Optional agent snapshots returned on the Nth call.
+    var agentsForCall: ((Int, Bool) -> [AgentUsageSnapshot])?
 
-    func payload() -> AgentUsagePayload {
+    func payload(includeCursor: Bool) -> AgentUsagePayload {
         calls += 1
+        includeCursorArgs.append(includeCursor)
         onCall?(calls)
+        let agents = agentsForCall?(calls, includeCursor) ?? []
         return AgentUsagePayload(
-            generatedAt: "2026-01-01T00:00:0\(min(calls, 9)).000Z", agents: [])
+            generatedAt: "2026-01-01T00:00:0\(min(calls, 9)).000Z", agents: agents)
     }
 }
 
@@ -49,7 +54,9 @@ private func settle(
     @Test func refreshIsDroppedWhileAFetchIsInFlight() async {
         let probe = ProviderProbe()
         let store = QuotaStore()
-        store.runProviders = { await probe.payload() }
+        store.runProviders = { includeCursor in
+            await probe.payload(includeCursor: includeCursor)
+        }
 
         probe.onCall = { call in
             // A second automatic refresh arriving mid-fetch is discarded.
@@ -59,6 +66,7 @@ private func settle(
 
         await settle(until: { !store.isRefreshing }, "refresh to finish")
         #expect(probe.calls == 1)
+        #expect(probe.includeCursorArgs == [false])
         #expect(store.pendingUserRefresh == false)
     }
 
@@ -67,7 +75,9 @@ private func settle(
     @Test func refreshNowMidFetchRunsTheProvidersAgain() async {
         let probe = ProviderProbe()
         let store = QuotaStore()
-        store.runProviders = { await probe.payload() }
+        store.runProviders = { includeCursor in
+            await probe.payload(includeCursor: includeCursor)
+        }
 
         probe.onCall = { call in
             if call == 1 {
@@ -87,7 +97,9 @@ private func settle(
     @Test func repeatedPressesCoalesceIntoOneExtraPass() async {
         let probe = ProviderProbe()
         let store = QuotaStore()
-        store.runProviders = { await probe.payload() }
+        store.runProviders = { includeCursor in
+            await probe.payload(includeCursor: includeCursor)
+        }
 
         probe.onCall = { call in
             if call == 1 {
@@ -107,7 +119,9 @@ private func settle(
     @Test func spinnerStaysUpAcrossTheHandOff() async {
         let probe = ProviderProbe()
         let store = QuotaStore()
-        store.runProviders = { await probe.payload() }
+        store.runProviders = { includeCursor in
+            await probe.payload(includeCursor: includeCursor)
+        }
 
         probe.onCall = { call in
             if call == 1 { store.refreshNow() }
@@ -125,7 +139,9 @@ private func settle(
     @Test func refreshNowWhenIdleStartsAFetch() async {
         let probe = ProviderProbe()
         let store = QuotaStore()
-        store.runProviders = { await probe.payload() }
+        store.runProviders = { includeCursor in
+            await probe.payload(includeCursor: includeCursor)
+        }
 
         store.refreshNow()
         #expect(store.isRefreshing)
@@ -133,5 +149,55 @@ private func settle(
 
         await settle(until: { !store.isRefreshing }, "idle refreshNow to finish")
         #expect(probe.calls == 1)
+    }
+
+    /// Cursor quota polling is gated behind the cursorUsage opt-in: off by
+    /// default, enabling after start triggers a fresh pass with Cursor enabled,
+    /// and disabling immediately removes Cursor from the published payload and
+    /// strips any racing in-flight Cursor snapshot.
+    @Test func cursorQuotaOptInGatesPollingAndStripsStaleSnapshots() async {
+        let probe = ProviderProbe()
+        let store = QuotaStore()
+        let cursorSnapshot = AgentUsageSnapshot(
+            clientId: "cursor", source: "oauth", updatedAt: "2026-01-01T00:00:01.000Z",
+            windows: [UsageWindow(label: "Monthly", usedPercent: 40, remainingPercent: 60)])
+        let claudeSnapshot = AgentUsageSnapshot(
+            clientId: "claude", source: "oauth", updatedAt: "2026-01-01T00:00:01.000Z",
+            windows: [UsageWindow(label: "Session", usedPercent: 20, remainingPercent: 80)])
+
+        probe.agentsForCall = { _, includeCursor in
+            includeCursor ? [claudeSnapshot, cursorSnapshot] : [claudeSnapshot]
+        }
+        store.runProviders = { includeCursor in
+            await probe.payload(includeCursor: includeCursor)
+        }
+
+        // Default is opted out: initial start skips Cursor.
+        #expect(store.cursorQuotaEnabled == false)
+        store.start()
+        await settle(until: { !store.isRefreshing }, "initial start refresh")
+        #expect(probe.includeCursorArgs == [false])
+        #expect(store.payload?.agents.map(\.clientId) == ["claude"])
+
+        // Enabling after start kicks a refresh with includeCursor == true.
+        store.setCursorQuotaEnabled(true)
+        await settle(until: { !store.isRefreshing }, "opt-in cursor refresh")
+        #expect(probe.includeCursorArgs == [false, true])
+        #expect(store.payload?.agents.map(\.clientId) == ["claude", "cursor"])
+        #expect(store.planSnapshots["cursor"] != nil)
+
+        // Disabling mid-flight while a cursor-enabled fetch is running must
+        // drop Cursor immediately and prevent the racing response from putting
+        // Cursor back into payload.
+        probe.onCall = { call in
+            if call == 3 {
+                store.setCursorQuotaEnabled(false)
+            }
+        }
+        store.refreshNow()
+        await settle(until: { !store.isRefreshing }, "racing disable refresh")
+        #expect(probe.includeCursorArgs == [false, true, true])
+        #expect(store.payload?.agents.map(\.clientId) == ["claude"])
+        #expect(store.planSnapshots["cursor"] == nil)
     }
 }

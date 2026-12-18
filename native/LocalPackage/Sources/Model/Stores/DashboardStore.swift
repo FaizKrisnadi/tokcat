@@ -449,6 +449,33 @@ public final class DashboardStore: ObservableObject {
     private let usageCache = UsageCache()
     private var lastRefreshCompletedAt: Date?
     private var autoRefreshTask: Task<Void, Never>?
+    /// Set when `refresh()` arrives while a collection is already in flight.
+    /// Drained in `refresh()` so a rebuild triggered right after a Cursor
+    /// cache write/clear (or manual ⌘R) is never dropped.
+    var pendingRefresh = false
+    /// Injectable collector pass so the refresh state machine can be tested
+    /// without scanning the machine's real logs or hitting cursor.com.
+    var runCollection: @Sendable (_ cursorEnabled: Bool, _ cache: UsageCache) async -> Result<UsagePayload, any Error> = {
+        cursorEnabled, cache in
+        // Mirror refresh_graph/spawn_refresh_loop (lib.rs:92-94,
+        // 306-307): with the opt-in enabled, top up the Cursor
+        // events cache before the rebuild so the graph sees fresh
+        // data. Best-effort — offline/signed-out must not block
+        // the local collection.
+        if cursorEnabled {
+            try? await CursorUsageFetcher.refreshCache()
+        }
+        do { return .success(try UsageGraph.run(year: "", cache: cache)) }
+        catch { return .failure(error) }
+    }
+    /// Injectable cache-clear seam used when `cursorUsage` is turned off while
+    /// a cursor-enabled collection is already in flight.
+    var clearCursorCache: @Sendable () -> Void = {
+        CursorUsageFetcher.clearCache()
+    }
+    /// Minimum visible spinner duration (~450ms, matching the Rust app's
+    /// floor); overridable in tests so unit tests do not sleep wall-clock time.
+    var minimumRefreshDuration: TimeInterval = 0.45
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -521,44 +548,73 @@ public final class DashboardStore: ObservableObject {
 
     /// Run the collector off-main and publish the result. Synchronous and
     /// seconds-long on big logs, so it always runs in a detached task.
+    ///
+    /// A call arriving while a collection is already in flight sets
+    /// `pendingRefresh` and coalesces into one follow-up pass, so a rebuild
+    /// triggered right after a Cursor cache update or clear is never dropped.
     public func refresh() {
-        guard !isRefreshing else { return }
+        guard !isRefreshing else {
+            pendingRefresh = true
+            return
+        }
         isRefreshing = true
-        let cursorEnabled = settings.cursorUsage
+        let collect = runCollection
+        let clearCache = clearCursorCache
+        let minDuration = minimumRefreshDuration
         Task { [weak self, usageCache] in
             let started = Date()
-            let result = await Task.detached(priority: .userInitiated) {
-                () -> Result<UsagePayload, any Error> in
-                // Mirror refresh_graph/spawn_refresh_loop (lib.rs:92-94,
-                // 306-307): with the opt-in enabled, top up the Cursor
-                // events cache before the rebuild so the graph sees fresh
-                // data. Best-effort — offline/signed-out must not block
-                // the local collection.
-                if cursorEnabled {
-                    try? await CursorUsageFetcher.refreshCache()
+            while true {
+                guard let cursorEnabled = self?.settings.cursorUsage else { return }
+                let result = await Task.detached(priority: .userInitiated) {
+                    await collect(cursorEnabled, usageCache)
+                }.value
+                guard let currentCursorEnabled = self?.settings.cursorUsage else { return }
+                // If Cursor usage was turned off while a cursor-enabled pass
+                // was in flight, that pass may have recreated tokcat-events.json
+                // after clearCache() ran. Clear it again and queue a clean
+                // rebuild instead of publishing stale Cursor history.
+                if cursorEnabled && !currentCursorEnabled {
+                    await Task.detached(priority: .utility) {
+                        clearCache()
+                    }.value
+                    guard let store = self else { return }
+                    store.pendingRefresh = false
+                    continue
                 }
-                do { return .success(try UsageGraph.run(year: "", cache: usageCache)) }
-                catch { return .failure(error) }
-            }.value
-            // Keep the refreshing state visible for ~450ms (the Rust app's
-            // floor): with the warm cache a collection takes ~0.1s, and a
-            // sub-frame spinner reads as "⌘R did nothing".
-            let elapsed = Date().timeIntervalSince(started)
-            if elapsed < 0.45 {
-                try? await Task.sleep(nanoseconds: UInt64((0.45 - elapsed) * 1_000_000_000))
+                if let store = self {
+                    switch result {
+                    case .success(let payload):
+                        store.fullPayload = payload
+                        store.lastError = nil
+                    case .failure(let error):
+                        store.lastError = "\(error)"
+                    }
+                    store.lastRefreshCompletedAt = Date()
+                    store.isLoading = false
+                    store.recomputeDerived()
+                    if store.pendingRefresh {
+                        store.pendingRefresh = false
+                        continue
+                    }
+                } else {
+                    return
+                }
+                // Keep the refreshing state visible for ~450ms (the Rust app's
+                // floor): with the warm cache a collection takes ~0.1s, and a
+                // sub-frame spinner reads as "⌘R did nothing".
+                let elapsed = Date().timeIntervalSince(started)
+                if elapsed < minDuration {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64((minDuration - elapsed) * 1_000_000_000))
+                }
+                guard let store = self else { return }
+                if store.pendingRefresh {
+                    store.pendingRefresh = false
+                    continue
+                }
+                store.isRefreshing = false
+                return
             }
-            guard let self else { return }
-            switch result {
-            case .success(let payload):
-                self.fullPayload = payload
-                self.lastError = nil
-            case .failure(let error):
-                self.lastError = "\(error)"
-            }
-            self.lastRefreshCompletedAt = Date()
-            self.isLoading = false
-            self.isRefreshing = false
-            self.recomputeDerived()
         }
     }
 
@@ -576,6 +632,7 @@ public final class DashboardStore: ObservableObject {
     /// Refresh on panel-show only when the data is stale (mirrors the Rust
     /// ONESHOT_MAX_AGE_SECS gate).
     public func refreshIfStale(now: Date = Date()) {
+        guard !isRefreshing else { return }
         guard let last = lastRefreshCompletedAt else {
             refresh()
             return

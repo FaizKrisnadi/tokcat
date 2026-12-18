@@ -83,9 +83,9 @@ public enum CursorQuotaProvider {
     /// "not set up" and the tile stays hidden rather than showing a
     /// permanent sign-in error.
     ///
-    /// Note this is independent of the `cursorUsage` opt-in, which gates the
-    /// historical event fetch feeding the contribution graph. Plan quota is
-    /// read here on the same terms as every other agent's limits.
+    /// Callers (`AgentQuota.run(includeCursor:)`) additionally gate invoking
+    /// this provider behind the `cursorUsage` opt-in so Tokcat does not send
+    /// authenticated requests to `api2.cursor.sh` while Cursor is opted out.
     public static var isConfigured: Bool {
         CursorState.readStateValue("cursorAuth/accessToken") != nil
     }

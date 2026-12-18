@@ -98,4 +98,34 @@ import Testing
         // Clearing again is a no-op, not an error.
         CursorUsageFetcher.clearCache(home: home.path)
     }
+
+    @Test func writeCacheEnforcesPrivatePermissionsAndCleansUpTempOnFailure() throws {
+        let home = try tempHome("perms")
+        defer { try? FileManager.default.removeItem(at: home) }
+
+        let path = CursorUsageFetcher.cachePath(home: home.path)
+        let dir = path.deletingLastPathComponent()
+        // Pre-create with permissive mode to verify writeCache tightens it to 0700.
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+
+        try CursorUsageFetcher.writeCache(
+            CursorCache(fetchedAtMs: 123, events: []), home: home.path)
+
+        let dirMode = (try FileManager.default.attributesOfItem(atPath: dir.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        let fileMode = (try FileManager.default.attributesOfItem(atPath: path.path)[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((dirMode & 0o777) == 0o700)
+        #expect((fileMode & 0o777) == 0o600)
+
+        // Force rename(2) failure by turning the target path into a directory
+        // and verify no `.tmp` file leaks behind.
+        try FileManager.default.removeItem(at: path)
+        try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
+        #expect(throws: (any Error).self) {
+            try CursorUsageFetcher.writeCache(
+                CursorCache(fetchedAtMs: 456, events: []), home: home.path)
+        }
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: dir.path)
+        #expect(leftovers == ["tokcat-events.json"])
+    }
 }

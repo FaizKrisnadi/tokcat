@@ -39,7 +39,7 @@ private func describeSnapshot(_ name: String, _ snapshot: AgentUsageSnapshot) {
 @Suite struct QuotaLiveSmokeTests {
     @Test(.enabled(if: liveSmokeEnabled, "set TOKCAT_LIVE_SMOKE=1 to run"))
     func claudeLive() async {
-        guard ClaudeQuotaProvider.isConfigured else {
+        guard await ClaudeQuotaProvider.isConfigured else {
             print("[live-smoke] claude: not configured, skipping")
             return
         }

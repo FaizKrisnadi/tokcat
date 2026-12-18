@@ -346,10 +346,9 @@ public enum CodexQuotaProvider {
         return refreshed
     }
 
-    /// `save_codex_credentials`: plain (non-atomic) write of pretty JSON,
-    /// updating the token fields inside the original parsed object so
-    /// unknown keys are preserved. Mirrors the Rust behavior exactly —
-    /// including the non-atomic write.
+    /// `save_codex_credentials`: atomic `0600` write of pretty JSON, updating
+    /// the token fields inside the original parsed object so unknown keys are
+    /// preserved without risking truncation or loss of rotated refresh tokens.
     static func saveCodexCredentials(_ credentials: CodexCredentials) throws {
         var raw = credentials.rawJSON
         var tokens = (raw["tokens"] as? [String: Any]) ?? [:]
@@ -372,8 +371,9 @@ public enum CodexQuotaProvider {
             throw QuotaError("encode Codex auth.json: serialization failed")
         }
         do {
-            // fs::write — intentionally not atomic, mirroring the Rust code.
-            try data.write(to: credentials.authPath)
+            try atomicWritePrivateFile(data, to: credentials.authPath, permissions: 0o600)
+        } catch let error as QuotaError {
+            throw QuotaError("save Codex auth.json: \(error)")
         } catch {
             throw QuotaError("save Codex auth.json: \(error.localizedDescription)")
         }

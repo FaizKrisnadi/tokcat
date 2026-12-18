@@ -155,12 +155,15 @@ final class AppMain {
                     .removeDuplicates()
                     .sink { detailed in liveTrace.setDetailedTrace(detailed) }
                     .store(in: &Self.cancellables)
-                // Same Cursor opt-in as the historical event cache: live
-                // polling is another cursor.com/api2.cursor.sh call.
+                // Same Cursor opt-in as the historical event cache: both live
+                // polling and quota are cursor.com/api2.cursor.sh calls.
                 store.$settings
                     .map(\.cursorUsage)
                     .removeDuplicates()
-                    .sink { enabled in liveTrace.setCursorLiveEnabled(enabled) }
+                    .sink { enabled in
+                        liveTrace.setCursorLiveEnabled(enabled)
+                        quota.setCursorQuotaEnabled(enabled)
+                    }
                     .store(in: &Self.cancellables)
 
                 store.start()

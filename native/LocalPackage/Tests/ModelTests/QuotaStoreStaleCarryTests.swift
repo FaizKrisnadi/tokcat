@@ -166,7 +166,7 @@ private actor CallCounter {
     @Test func publishedPayloadKeepsTheNumbersAcrossAFailure() async {
         let store = QuotaStore()
         let calls = CallCounter()
-        store.runProviders = {
+        store.runProviders = { _ in
             await calls.next() == 1
                 ? payload(
                     "2026-01-01T00:00:00.000Z", [good("claude", at: "2026-01-01T00:00:00.000Z")])

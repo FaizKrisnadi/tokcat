@@ -202,13 +202,17 @@ public enum CursorUsageFetcher {
         try writeCache(cache, home: home)
     }
 
-    /// Atomic tmp+rename write, mirroring `write_cache`.
+    /// Atomic tmp+rename write with `0700` directory and `0600` file permissions.
     static func writeCache(_ cache: CursorCache, home: String) throws {
         let path = cachePath(home: home)
         let dir = path.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(
-                at: dir, withIntermediateDirectories: true)
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o700], ofItemAtPath: dir.path)
         } catch {
             throw QuotaError("create cursor cache dir: \(error.localizedDescription)")
         }
@@ -218,21 +222,12 @@ public enum CursorUsageFetcher {
         } catch {
             throw QuotaError("serialize cursor cache: \(error.localizedDescription)")
         }
-        let tmp = path.deletingPathExtension().appendingPathExtension("json.tmp")
         do {
-            try json.write(to: tmp)
+            try atomicWritePrivateFile(json, to: path, permissions: 0o600)
+        } catch let error as QuotaError {
+            throw QuotaError("write cursor cache: \(error)")
         } catch {
             throw QuotaError("write cursor cache: \(error.localizedDescription)")
-        }
-        do {
-            // rename(2) semantics: atomically replace any existing file.
-            if FileManager.default.fileExists(atPath: path.path) {
-                _ = try FileManager.default.replaceItemAt(path, withItemAt: tmp)
-            } else {
-                try FileManager.default.moveItem(at: tmp, to: path)
-            }
-        } catch {
-            throw QuotaError("commit cursor cache: \(error.localizedDescription)")
         }
     }
 }
